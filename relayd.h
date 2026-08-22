@@ -37,6 +37,8 @@
 #include <event.h>
 #include <imsg.h>
 
+#include <siphash.h>
+
 #include <openssl/ssl.h>
 #include <tls.h>
 
@@ -93,8 +95,23 @@
 #define CONFIG_ALL		0xff
 
 #define SMALL_READ_BUF_SIZE	1024
-#define ICMP_BUF_SIZE		64
 #define ICMP_RCVBUF_SIZE	262144
+
+struct tv64 {
+	u_int64_t	tv64_sec;
+	u_int64_t	tv64_nsec;
+};
+
+struct icmp_payload {
+	u_int32_t	host_id;
+	struct tv64	tv64;
+	u_int8_t	mac[SIPHASH_DIGEST_LENGTH];
+};
+
+#define	ECHOLEN		8	/* icmp echo header len excluding time */
+#define	ECHOTMLEN	sizeof(struct icmp_payload)
+#define	MAXIPLEN	60
+#define	ICMP_RCVLEN	(MAXIPLEN + ECHOLEN + ECHOTMLEN)
 
 #define AGENTX_RECONNECT_TIMEOUT	{ 3, 0 }	/* sec, usec */
 
@@ -454,6 +471,9 @@ struct host {
 	u_int16_t		 he;
 	int			 code;
 	u_int16_t		 icmp_ident;
+	u_int16_t		 icmp_hseq;
+	SIPHASH_KEY		 icmp_sip_key;
+	struct tv64		 icmp_tv_offset;
 	struct ctl_tcp_event	 cte;
 };
 TAILQ_HEAD(hostlist, host);

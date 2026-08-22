@@ -45,6 +45,8 @@ void	icmp_checks_timeout(struct ctl_icmp_event *, enum host_error);
 void	send_icmp(int, short, void *);
 void	recv_icmp(int, short, void *);
 int	in_cksum(u_short *, int);
+void	icmp_mac(struct host const *, struct icmp_payload *,
+    u_int8_t out[SIPHASH_DIGEST_LENGTH]);
 
 void
 icmp_setup(struct relayd *env, struct ctl_icmp_event *cie, int af)
@@ -77,6 +79,9 @@ schedule_icmp(struct relayd *env, struct host *host)
 	host->last_up = host->up;
 	host->flags &= ~(F_CHECK_SENT|F_CHECK_DONE);
 	host->icmp_ident = arc4random() & 0xFFFF;
+	host->icmp_hseq = arc4random() & 0xFFFF;
+	arc4random_buf(&host->icmp_sip_key, sizeof(host->icmp_sip_key));
+	arc4random_buf(&host->icmp_tv_offset, sizeof(host->icmp_tv_offset));
 
 	if (((struct sockaddr *)&host->conf.ss)->sa_family == AF_INET)
 		env->sc_has_icmp = 1;
@@ -164,10 +169,11 @@ send_icmp(int s, short event, void *arg)
 	struct sockaddr		*to;
 	struct icmp		*icp;
 	struct icmp6_hdr	*icp6;
+	struct icmp_payload	 pl;
 	ssize_t			 r;
-	u_char			 packet[ICMP_BUF_SIZE];
+	u_char			 packet[ECHOLEN + ECHOTMLEN];
 	socklen_t		 slen, len;
-	int			 i = 0, ttl;
+	int			 ttl;
 	u_int32_t		 id;
 
 	if (event == EV_TIMEOUT) {
@@ -201,22 +207,27 @@ send_icmp(int s, short event, void *arg)
 			if (((struct sockaddr *)&host->conf.ss)->sa_family !=
 			    cie->af)
 				continue;
-			i++;
+			host->icmp_hseq = arc4random() & 0xFFFF;
 			to = (struct sockaddr *)&host->conf.ss;
 			id = htonl(host->conf.id);
 
+			pl.host_id = id;
+			icmp_mac(host, &pl, pl.mac);
+			memcpy(packet + ECHOLEN, &pl, sizeof(pl));
 			if (cie->af == AF_INET) {
-				icp->icmp_seq = htons(i);
-				icp->icmp_cksum = 0;
-				icp->icmp_mask = id;
+				icp->icmp_seq = host->icmp_hseq;
 				icp->icmp_id = host->icmp_ident;
+				icp->icmp_cksum = 0;
+			} else {
+				icp6->icmp6_seq = host->icmp_hseq;
+				icp6->icmp6_id = host->icmp_ident;
+				icp6->icmp6_cksum = 0;
+			}
+
+			if (cie->af == AF_INET) {
 				icp->icmp_cksum = in_cksum((u_short *)icp,
 				    sizeof(packet));
 			} else {
-				icp6->icmp6_seq = htons(i);
-				icp6->icmp6_id = host->icmp_ident;
-				icp6->icmp6_cksum = 0;
-				memcpy(packet + sizeof(*icp6), &id, sizeof(id));
 				icp6->icmp6_cksum = in_cksum((u_short *)icp6,
 				    sizeof(packet));
 			}
@@ -294,8 +305,13 @@ recv_icmp(int s, short event, void *arg)
 	struct icmp6_hdr	*icp6;
 	u_int16_t		 icpid;
 	struct host		*host;
+	struct icmp_payload	 pl;
+	struct ip		*ip;
 	ssize_t			 r;
 	u_int32_t		 id;
+	u_int8_t		 expected[SIPHASH_DIGEST_LENGTH];
+	size_t			 off;
+	size_t			 hlen = 0;
 
 	if (event == EV_TIMEOUT) {
 		icmp_checks_timeout(cie, HCE_ICMP_READ_TIMEOUT);
@@ -306,25 +322,30 @@ recv_icmp(int s, short event, void *arg)
 	bzero(&ss, sizeof(ss));
 	slen = sizeof(ss);
 
-	r = recvfrom(s, packet, sizeof(packet), 0,
-	    (struct sockaddr *)&ss, &slen);
-	if (r == -1 || r != ICMP_BUF_SIZE) {
-		if (r == -1 && errno != EAGAIN && errno != EINTR)
+	r = recvfrom(s, packet, sizeof(packet), 0, (struct sockaddr *)&ss,
+	    &slen);
+	if (r == -1) {
+		if (errno != EAGAIN && errno != EINTR) {
 			log_debug("%s: receive error", __func__);
-		goto retry;
+			goto retry;
+		}
 	}
 
 	if (cie->af == AF_INET) {
-		icp = (struct icmp *)(packet + sizeof(struct ip));
-		if (icp->icmp_type != ICMP_ECHOREPLY)
+		if ((size_t)r < sizeof(struct ip))
 			goto retry;
-		icpid = icp->icmp_id;
+		ip = (struct ip *)packet;
+		hlen = ip->ip_hl << 2;
+		if ((size_t)r < hlen + ECHOLEN + ECHOTMLEN)
+			goto retry;
+		icp = (struct icmp *)(packet + hlen);
+		icpid = ntohs(icp->icmp_id);
 		id = icp->icmp_mask;
 	} else {
-		icp6 = (struct icmp6_hdr *)packet;
-		if (icp6->icmp6_type != ICMP6_ECHO_REPLY)
+		if ((size_t)r < ECHOLEN + ECHOTMLEN)
 			goto retry;
-		icpid = icp6->icmp6_id;
+		icp6 = (struct icmp6_hdr *)packet;
+		icpid = ntohs(icp6->icmp6_id);
 		memcpy(&id, packet + sizeof(*icp6), sizeof(id));
 	}
 	id = ntohl(id);
@@ -340,6 +361,17 @@ recv_icmp(int s, short event, void *arg)
 		goto retry;
 	}
 
+	off = (cie->af == AF_INET) ? hlen + ECHOLEN :
+	    sizeof(struct icmp6_hdr);
+
+	memcpy(&pl, packet + off, sizeof(pl));
+
+	icmp_mac(host, &pl, expected);
+	if (timingsafe_memcmp(pl.mac, expected, sizeof(expected)) != 0) {
+		log_warnx("%s: icmp reply mac mismatch", __func__);
+		goto retry;
+	}
+
 	host->up = HOST_UP;
 	host->flags |= F_CHECK_DONE;
 	hce_notify_done(host, HCE_ICMP_OK);
@@ -350,6 +382,31 @@ recv_icmp(int s, short event, void *arg)
  retry:
 	event_again(&cie->ev, s, EV_TIMEOUT|EV_READ, recv_icmp,
 	    &cie->tv_start, &cie->env->sc_conf.timeout, cie);
+}
+
+void
+icmp_mac(struct host const *h, struct icmp_payload *pl,
+    u_int8_t out[SIPHASH_DIGEST_LENGTH])
+{
+	SIPHASH_CTX ctx;
+	u_int16_t const h_id = h->icmp_ident;
+	u_int16_t const h_seq = h->icmp_hseq;
+	struct timespec ts;
+	struct tv64 *tv64 = &pl->tv64;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == -1)
+		fatal("clock_gettime(CLOCK_MONOTONIC)");
+	tv64->tv64_sec = htobe64((u_int64_t)ts.tv_sec +
+	    h->icmp_tv_offset.tv64_sec);
+	tv64->tv64_nsec = htobe64((u_int64_t)ts.tv_nsec +
+	    h->icmp_tv_offset.tv64_nsec);
+
+	SipHash24_Init(&ctx, &h->icmp_sip_key);
+	SipHash24_Update(&ctx, &pl->host_id, sizeof(pl->host_id));
+	SipHash24_Update(&ctx, &h_id, sizeof(h_id));
+	SipHash24_Update(&ctx, tv64, sizeof(*tv64));
+	SipHash24_Update(&ctx, &h_seq, sizeof(h_seq));
+	SipHash24_Final(out, &ctx);
 }
 
 /* in_cksum from ping.c --
