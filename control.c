@@ -281,6 +281,10 @@ control_dispatch_imsg(int fd, short event, void *arg)
 		case IMSG_CTL_SESSION:
 			show_sessions(c);
 			break;
+		case IMSG_CTL_PROTOCOL:
+		case IMSG_CTL_RULE:
+			show_protoconf(c, imsg_get_type(&imsg));
+			break;
 		case IMSG_CTL_RDR_DISABLE:
 			if (imsg_get_data(&imsg, &id, sizeof(id)) == -1)
 				fatalx("%s: imsg_get_data", __func__);

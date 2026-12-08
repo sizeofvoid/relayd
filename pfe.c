@@ -269,6 +269,7 @@ pfe_dispatch_relay(int fd, struct privsep_proc *p, struct imsg *imsg)
 	struct relay		*rlay;
 	struct ctl_conn		*c;
 	struct rsession		 con, *s, *t;
+	struct ibuf		 ibuf;
 	int			 cid;
 	objid_t			 sid;
 
@@ -305,6 +306,20 @@ pfe_dispatch_relay(int fd, struct privsep_proc *p, struct imsg *imsg)
 		}
 		if (imsg_compose_event(&c->iev, IMSG_CTL_SESSION, 0, 0, -1,
 		    &con, sizeof(con)) == -1)
+			log_warn("%s: imsg_compose_event", __func__);
+		break;
+	case IMSG_CTL_PROTOCOL:
+	case IMSG_CTL_RULE:
+		cid = imsg_get_id(imsg);
+		if ((c = control_connbyfd(cid)) == NULL) {
+			log_debug("%s: control connection %d not found",
+			    __func__, cid);
+			return (0);
+		}
+		if (imsg_get_ibuf(imsg, &ibuf) == -1)
+			return (-1);
+		if (imsg_compose_event(&c->iev, imsg_get_type(imsg), 0, 0, -1,
+		    ibuf_data(&ibuf), ibuf_size(&ibuf)) == -1)
 			log_warn("%s: imsg_compose_event", __func__);
 		break;
 	case IMSG_CTL_END:
@@ -485,6 +500,22 @@ show_sessions(struct ctl_conn *c)
 			log_warn("%s: proc_compose_imsg", __func__);
 		c->waiting++;
 	}
+}
+
+void
+show_protoconf(struct ctl_conn *c, u_int16_t type)
+{
+	int			 cid;
+
+	/*
+	 * Protocols and rules only live in the relay processes and
+	 * all of them share the same configuration, ask the first one.
+	 */
+	cid = c->iev.ibuf.fd;
+	if (proc_compose_imsg(env->sc_ps, PROC_RELAY, 0, type, -1, -1, &cid,
+	    sizeof(cid)) == -1)
+		log_warn("%s: proc_compose_imsg", __func__);
+	c->waiting++;
 }
 
 int

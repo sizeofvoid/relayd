@@ -967,6 +967,8 @@ enum imsg_type {
 	IMSG_CTL_HOST,
 	IMSG_CTL_RELAY,
 	IMSG_CTL_SESSION,
+	IMSG_CTL_PROTOCOL,
+	IMSG_CTL_RULE,
 	IMSG_CTL_ROUTER,
 	IMSG_CTL_NETROUTE,
 	IMSG_CTL_TABLE_CHANGED,
@@ -1199,6 +1201,7 @@ void		 print_hex(uint8_t *, off_t, size_t);
 void	 pfe(struct privsep *, struct privsep_proc *);
 void	 show(struct ctl_conn *);
 void	 show_sessions(struct ctl_conn *);
+void	 show_protoconf(struct ctl_conn *, u_int16_t);
 int	 enable_rdr(struct ctl_conn *, struct ctl_id *);
 int	 enable_table(struct ctl_conn *, struct ctl_id *);
 int	 enable_host(struct ctl_conn *, struct ctl_id *, struct host *);

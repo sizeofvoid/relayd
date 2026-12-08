@@ -21,6 +21,7 @@
 #include <sys/time.h>
 #include <sys/socket.h>
 #include <sys/tree.h>
+#include <sys/uio.h>
 
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -59,6 +60,10 @@ void		 relay_shutdown(void);
 
 void		 relay_protodebug(struct relay *);
 void		 relay_ruledebug(struct relay_rule *);
+void		 relay_ctl_protocol(struct privsep_proc *, int,
+    struct protocol *);
+void		 relay_ctl_rule(struct privsep_proc *, int,
+    struct relay_rule *);
 void		 relay_init(struct privsep *, struct privsep_proc *p, void *);
 void		 relay_launch(void);
 int		 relay_socket(struct sockaddr_storage *, in_port_t,
@@ -1867,6 +1872,8 @@ relay_dispatch_pfe(int fd, struct privsep_proc *p, struct imsg *imsg)
 {
 	struct relay		*rlay;
 	struct rsession		*con, se;
+	struct protocol		*proto;
+	struct relay_rule	*rule;
 	struct ctl_natlook	 cnl;
 	struct timeval		 tv;
 	struct host		*host;
@@ -1989,11 +1996,112 @@ relay_dispatch_pfe(int fd, struct privsep_proc *p, struct imsg *imsg)
 		    &cid, sizeof(cid)) == -1)
 			log_warn("%s: proc_compose", __func__);
 		break;
+	case IMSG_CTL_PROTOCOL:
+		if (imsg_get_data(imsg, &cid, sizeof(cid)) == -1)
+			fatalx("%s: imsg_get_data", __func__);
+		TAILQ_FOREACH(proto, env->sc_protos, entry)
+			relay_ctl_protocol(p, cid, proto);
+		if (proc_compose(env->sc_ps, p->p_id, IMSG_CTL_END,
+		    &cid, sizeof(cid)) == -1)
+			log_warn("%s: proc_compose", __func__);
+		break;
+	case IMSG_CTL_RULE:
+		if (imsg_get_data(imsg, &cid, sizeof(cid)) == -1)
+			fatalx("%s: imsg_get_data", __func__);
+		TAILQ_FOREACH(proto, env->sc_protos, entry) {
+			TAILQ_FOREACH(rule, &proto->rules, rule_entry)
+				relay_ctl_rule(p, cid, rule);
+		}
+		if (proc_compose(env->sc_ps, p->p_id, IMSG_CTL_END,
+		    &cid, sizeof(cid)) == -1)
+			log_warn("%s: proc_compose", __func__);
+		break;
 	default:
 		return (-1);
 	}
 
 	return (0);
+}
+
+/*
+ * Send a protocol copy to relayctl
+ */
+void
+relay_ctl_protocol(struct privsep_proc *p, int cid, struct protocol *proto)
+{
+	struct protocol		 pr;
+
+	memcpy(&pr, proto, sizeof(pr));
+	pr.tlscapass = NULL;
+	memset(&pr.tlscerts, 0, sizeof(pr.tlscerts));
+	pr.style = NULL;
+	pr.cmp = NULL;
+	pr.validate = NULL;
+	pr.request = NULL;
+	pr.close = NULL;
+	memset(&pr.rules, 0, sizeof(pr.rules));
+	memset(&pr.entry, 0, sizeof(pr.entry));
+
+	if (proc_compose_imsg(env->sc_ps, p->p_id, -1, IMSG_CTL_PROTOCOL, cid,
+	    -1, &pr, sizeof(pr)) == -1)
+		log_warn("%s: proc_compose_imsg", __func__);
+}
+
+/*
+ * Send a rule copy to relayctl
+ */
+void
+relay_ctl_rule(struct privsep_proc *p, int cid, struct relay_rule *rule)
+{
+	struct relay_rule	 r;
+	struct iovec		 iov[1 + 2 * KEY_TYPE_MAX];
+	struct kv		*kv, *rkv;
+	size_t			 c, i;
+
+	/* no pointers to relayctl */
+	memcpy(&r, rule, sizeof(r));
+	memset(r.rule_skip, 0, sizeof(r.rule_skip));
+	memset(&r.rule_kvlist, 0, sizeof(r.rule_kvlist));
+	memset(&r.rule_entry, 0, sizeof(r.rule_entry));
+	memset(&r.rule_ctl, 0, sizeof(r.rule_ctl));
+	memset(&r.rule_kv[0], 0, sizeof(r.rule_kv[0]));
+	r.rule_table = NULL;
+
+	/* append the kv_key and kv_value strings after the rule */
+	c = 0;
+	iov[c].iov_base = &r;
+	iov[c++].iov_len = sizeof(r);
+	for (i = 1; i < KEY_TYPE_MAX; i++) {
+		kv = &rule->rule_kv[i];
+		rkv = &r.rule_kv[i];
+
+		memset(rkv, 0, sizeof(*rkv));
+		rkv->kv_type = kv->kv_type;
+		rkv->kv_option = kv->kv_option;
+		rkv->kv_digest = kv->kv_digest;
+		rkv->kv_flags = kv->kv_flags;
+
+		/* relayctl splits the strings by length */
+		if (kv->kv_key != NULL) {
+			r.rule_ctl.kvlen[i].key = strlen(kv->kv_key);
+			iov[c].iov_base = kv->kv_key;
+			iov[c++].iov_len = r.rule_ctl.kvlen[i].key;
+		} else {
+			r.rule_ctl.kvlen[i].key = -1;
+		}
+
+		if (kv->kv_value != NULL) {
+			r.rule_ctl.kvlen[i].value = strlen(kv->kv_value);
+			iov[c].iov_base = kv->kv_value;
+			iov[c++].iov_len = r.rule_ctl.kvlen[i].value;
+		} else {
+			r.rule_ctl.kvlen[i].value = -1;
+		}
+	}
+
+	if (proc_composev_imsg(env->sc_ps, p->p_id, -1, IMSG_CTL_RULE, cid,
+	    -1, iov, c) == -1)
+		log_warn("%s: proc_composev_imsg", __func__);
 }
 
 int
