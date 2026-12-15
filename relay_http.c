@@ -2495,7 +2495,7 @@ relay_http_path_match(struct http_descriptor *desc)
 	src = desc->http_path;
 
 	/* asterisk-form (OPTIONS *) and authority-form (CONNECT) */
-	if (strcmp(src, "*") == 0 ||
+	if (strcmp(src, "*") == 0 &&
 	    desc->http_method == HTTP_METHOD_CONNECT)
 		return (0);
 
