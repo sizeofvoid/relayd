@@ -2495,7 +2495,8 @@ relay_http_path_match(struct http_descriptor *desc)
 	src = desc->http_path;
 
 	/* asterisk-form (OPTIONS *) and authority-form (CONNECT) */
-	if (strcmp(src, "*") == 0 &&
+	if ((desc->http_method == HTTP_METHOD_OPTIONS &&
+	    strcmp(src, "*") == 0) ||
 	    desc->http_method == HTTP_METHOD_CONNECT)
 		return (0);
 
@@ -2506,9 +2507,9 @@ relay_http_path_match(struct http_descriptor *desc)
 		src = path;
 	}
 
-	/* Determines if semicolon in the URL (matrix variables)
-	 * and disable this behavior because it is a common way
-	 * of attempting to perform Reflected File Download Attacks
+	/*
+	 * Reject a semicolon (matrix variables), a common way to
+	 * attempt Reflected File Download attacks.
 	 */
 	if (strstr(src, ";") != NULL) {
 		log_debug("%s: path '%s': semicolon is not allowed"
