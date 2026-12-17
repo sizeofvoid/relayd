@@ -186,6 +186,28 @@ relay_http_header_name_valid(const char *name)
 	return (name[len] == '\0');
 }
 
+/*
+ * Return the set of protocols in the Upgrade header that the
+ * protocol configuration permits
+ */
+static u_int32_t
+relay_http_upgrade_set(struct protocol *proto, struct kvtree *headers)
+{
+	u_int32_t	 set = 0;
+	int		 i;
+
+	if ((proto->httpflags & HTTPFLAG_WEBSOCKETS) &&
+	    kv_find_value(headers, "Upgrade", "websocket", ",") != NULL)
+		set |= HTTP_UPGRADE_WEBSOCKET;
+
+	for (i = 0; i < proto->httpupgradecount; i++) {
+		if (kv_find_value(headers, "Upgrade",
+		    proto->httpupgrade[i], ",") != NULL)
+			set |= 1 << (i + 1); /* bit 0 is websocket */
+	}
+	return (set);
+}
+
 void
 relay_read_http(struct bufferevent *bev, void *arg)
 {
@@ -201,9 +223,11 @@ relay_read_http(struct bufferevent *bev, void *arg)
 	const char		*errstr;
 	size_t			 size, linelen;
 	struct kv		*hdr = NULL;
-	struct kv		*upgrade = NULL, *upgrade_ws = NULL;
 	struct kv		*connection_close = NULL;
-	int			 ws_response = 0;
+	struct http_session	*hs = con->se_priv;
+	struct http_method_node	*hmn, *last;
+	u_int32_t		 upgrade_set;
+	int			 upgrade, upgrade_res = 0;
 	int			 headers_only = 0;
 
 	getmonotime(&con->se_tv_last);
@@ -476,34 +500,75 @@ relay_read_http(struct bufferevent *bev, void *arg)
 		 */
 
 		upgrade = kv_find_value(&desc->http_headers,
-		    "Connection", "upgrade", ",");
-		upgrade_ws = kv_find_value(&desc->http_headers,
-		    "Upgrade", "websocket", ",");
-		ws_response = 0;
-		if (cre->dir == RELAY_DIR_REQUEST && upgrade_ws != NULL) {
-			if ((proto->httpflags & HTTPFLAG_WEBSOCKETS) == 0) {
+		    "Connection", "upgrade", ",") != NULL;
+		upgrade_set = relay_http_upgrade_set(proto,
+		    &desc->http_headers);
+		upgrade_res = 0;
+		if (cre->dir == RELAY_DIR_REQUEST) {
+			if ((proto->httpflags & HTTPFLAG_WEBSOCKETS) == 0 &&
+			    kv_find_value(&desc->http_headers,
+			    "Upgrade", "websocket", ",") != NULL) {
 				relay_abort_http(con, 403,
 				    "Websocket Forbidden", 0);
 				return;
-			} else if (upgrade == NULL) {
-				relay_abort_http(con, 400,
-				    "Bad Websocket Request", 0);
-				return;
-			} else if (desc->http_method != HTTP_METHOD_GET) {
-				relay_abort_http(con, 405,
-				    "Websocket Method Not Allowed", 0);
-				return;
+			}
+			/* RFC 6455 section 4.1: the handshake is a GET */
+			if ((upgrade_set & HTTP_UPGRADE_WEBSOCKET) &&
+			    desc->http_method != HTTP_METHOD_GET) {
+				upgrade_set &= ~HTTP_UPGRADE_WEBSOCKET;
+				if (upgrade_set == 0) {
+					relay_abort_http(con, 405,
+					    "Websocket Method Not Allowed", 0);
+					return;
+				}
+			}
+			if (upgrade_set != 0) {
+				if (!upgrade) {
+					relay_abort_http(con, 400,
+					    "Bad Upgrade Request", 0);
+					return;
+				}
+				if (desc->http_method != HTTP_METHOD_GET &&
+				    desc->http_method != HTTP_METHOD_POST) {
+					relay_abort_http(con, 405,
+					    "Upgrade Method Not Allowed", 0);
+					return;
+				}
+				/*
+				 * The protocol switches right after the
+				 * request, so it must not carry a body.
+				 * RFC 9112 section 6.3: without Content-Length
+				 * and Transfer-Encoding the body is empty.
+				 */
+				if (desc->http_chunked || cre->toread > 0) {
+					relay_abort_http(con, 400,
+					    "Bad Upgrade Request", 0);
+					return;
+				}
+				cre->toread = 0;
+
+				/* Remember the offer for the response. */
+				hmn = NULL;
+				SIMPLEQ_FOREACH(last, &hs->hs_methods,
+				    hmn_entry)
+					hmn = last;
+				if (hmn != NULL)
+					hmn->hmn_upgrade = upgrade_set;
 			}
 		} else if (cre->dir == RELAY_DIR_RESPONSE &&
 		    desc->http_status == 101) {
-			if (upgrade_ws != NULL && upgrade != NULL &&
-			    (proto->httpflags & HTTPFLAG_WEBSOCKETS)) {
-				ws_response = 1;
+			/*
+			 * Only switch to a permitted protocol that
+			 * the client has asked for.
+			 */
+			if (upgrade &&
+			    (upgrade_set & desc->http_upgrade) != 0) {
+				upgrade_res = 1;
 				cre->dst->toread = TOREAD_UNLIMITED;
 				cre->dst->bev->readcb = relay_read;
 			} else {
 				relay_abort_http(con, 502,
-				    "Bad Websocket Gateway", 0);
+				    "Bad Upgrade Gateway", 0);
 				return;
 			}
 		}
@@ -514,7 +579,7 @@ relay_read_http(struct bufferevent *bev, void *arg)
 		 * RFC 9112 section 6.3: these responses end at the empty
 		 * line after the header section. 101 upgrades become streams.
 		 */
-		headers_only = cre->dir == RELAY_DIR_RESPONSE && !ws_response &&
+		headers_only = cre->dir == RELAY_DIR_RESPONSE && !upgrade_res &&
 		    (desc->http_request_method == HTTP_METHOD_HEAD ||
 		     (desc->http_status >= 100 && desc->http_status < 200) ||
 		     desc->http_status == 204 || desc->http_status == 304);
@@ -590,10 +655,10 @@ relay_read_http(struct bufferevent *bev, void *arg)
 		 * Ask the server to close the connection after this request
 		 * since we don't read any further request headers. Only add
 		 * this header if it does not already exist or if this is a
-		 * outbound websocket upgrade response.
+		 * outbound protocol upgrade response.
 		 */
 		if (cre->toread == TOREAD_UNLIMITED &&
-		    connection_close == NULL && !ws_response)
+		    connection_close == NULL && !upgrade_res)
 			if (kv_add(&desc->http_headers, "Connection",
 			    "close", 0) == NULL)
 				goto fail;
@@ -864,6 +929,7 @@ relay_reset_http(struct ctl_relay_event *cre)
 	desc->http_request_method = 0;
 	desc->http_chunked = 0;
 	desc->http_cl = NULL;
+	desc->http_upgrade = 0;
 	cre->headerlen = 0;
 	cre->line = 0;
 	cre->done = 0;
@@ -2169,8 +2235,10 @@ relay_http_parse_startline_res(struct ctl_relay_event *cre, char *line,
 		*request_method = HTTP_METHOD_NONE;
 		log_debug("%s: session %d unbalanced response",
 		    __func__, con->se_id);
+		desc->http_upgrade = 0;
 	} else {
 		*request_method = hmn->hmn_method;
+		desc->http_upgrade = hmn->hmn_upgrade;
 	}
 
 	/*

@@ -251,6 +251,8 @@ struct http_descriptor {
 	char			*http_version;
 	unsigned int		 http_status;
 
+	u_int32_t		 http_upgrade;
+
 	/* Rewritten path remains NULL if not used */
 	char			*http_path_alias;
 
@@ -259,8 +261,11 @@ struct http_descriptor {
 	struct kvtree		 http_headers;
 };
 
+#define HTTP_UPGRADE_WEBSOCKET	0x01
+
 struct http_method_node {
 	enum httpmethod			hmn_method;
+	u_int32_t			hmn_upgrade;
 	SIMPLEQ_ENTRY(http_method_node)	hmn_entry;
 };
 

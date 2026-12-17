@@ -1119,6 +1119,11 @@ Valid options are:
 .It Ic headerlen Ar number
 Set the maximum size of all HTTP headers in bytes.
 The default value is 8192 and it is limited to a maximum of 131072.
+.It Ic upgrade Ar protocol
+Allow connection upgrade to
+.Ar protocol
+with a GET or POST request without body.
+Can be specified up to 8 times.
 .It Ic websockets
 Allow connection upgrade to websocket protocol.
 The default is

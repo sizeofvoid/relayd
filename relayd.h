@@ -733,6 +733,9 @@ struct relay_ticket_key {
 
 #define HTTPFLAG_WEBSOCKETS	0x01
 
+#define HTTP_UPGRADE_MAX	8	/* tokens permitted by "http upgrade" */
+#define HTTP_UPGRADE_LEN	64	/* max token length incl. NUL */
+
 struct keyname {
 	TAILQ_ENTRY(keyname)	 entry;
 	char			*name;
@@ -752,6 +755,8 @@ struct protocol {
 	u_int8_t		 tcpipminttl;
 	size_t			 httpheaderlen;
 	int			 httpflags;
+	char			 httpupgrade[HTTP_UPGRADE_MAX][HTTP_UPGRADE_LEN];
+	int			 httpupgradecount;
 	u_int8_t		 tlsflags;
 	char			 tlsciphers[768];
 	char			 tlsdhparams[128];
