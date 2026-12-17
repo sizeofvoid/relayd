@@ -706,20 +706,50 @@ data, with the IP address and port of the remote host as well as the
 server.
 .El
 .It Xo
-.Ic forward to
+.Ic forward Ar name
+.Op Ic with tls
+.Ic to
 .Pf < Ar table Ns >
 .Op Ic port Ar port
 .Ar options ...
+.Op Ic backup Ar name
 .Xc
 Like the previous directive, but connect to a host from the specified
 table; see the
 .Sx Tables
 section above for information about table options.
-This directive can be specified multiple times.
-At least one entry for the main table is mandatory.
-As above, use the
+This directive can be specified multiple times, each time with a unique
+.Ar name .
+Each forward has its own port, health check, mode and TLS settings.
+Rules in the protocol select a forward by its
+.Ar name ,
+see
+.Ic forward to
+in the
+.Sx Filter rules
+section.
+If no rule selects a forward, the first one is used.
+.Pp
+The
 .Ic with tls
-directive to enable client-side TLS mode when connecting to the remote host.
+directive enables client-side TLS mode for this forward only,
+so TLS and plain text forwards can be combined in one relay.
+.Pp
+If the table of a forward is down, the forward with the
+.Ic backup
+.Ar name
+is used instead.
+A backup forward may have a backup itself, but the backups must not
+form a loop.
+.Pp
+The unnamed form
+.Ic forward Oo Ic with tls Oc Ic to Pf < Ar table Ns >
+is deprecated and will be removed in the next release.
+It uses the first table that is up and falls back to the following
+tables in the order of the configuration;
+.Ic with tls
+applies to all tables of the relay.
+Named and unnamed forwards to tables cannot be combined in one relay.
 .It Xo
 .Ic forward to
 .Ic destination
@@ -1209,14 +1239,22 @@ This rule only matches for connections to the specified destination.
 The destination is the address the client was connecting to,
 typically the relay's listen address in non-transparent mode,
 not the address of the forwarded backend connection.
-.It Ic forward to Pf < Ar table Ns >
-Forward the request to a server in the specified table.
+.It Ic forward to Ar name
+Forward the request to the relay forward with the specified
+.Ar name .
 With this option, requests can be passed to specific backend servers.
-A corresponding
-.Ic forward to
-declaration in the
+Every relay using this protocol must have a
+.Ic forward
+with this
+.Ar name ;
+see the
 .Sx Relays
-section is required.
+section.
+.It Ic forward to Pf < Ar table Ns >
+This form is deprecated, use
+.Ic forward to Ar name
+instead.
+Forward the request to the unnamed relay forward with the specified table.
 .It Ic label Ar string
 The label will be printed as part of the error message if the
 .Ic return error
@@ -1933,11 +1971,36 @@ http protocol "https" {
 relay "tlsaccel" {
 	listen on www.example.com port 443 tls
 	protocol "https"
-	forward to <phphosts> port 8080 mode loadbalance check tcp
+	forward "php" to <phphosts> port 8080 mode loadbalance check tcp
 }
 .Ed
 .Pp
-The second relay example will accept incoming connections to port
+The next relay passes requests to different backends by their
+host name.
+The
+.Dq wiki
+forward falls back to a standby server and the
+.Dq api
+forward connects to its backend with TLS:
+.Bd -literal -offset indent
+http protocol "vhosts" {
+	block
+	pass request url "wiki.example.com/" forward to "wiki"
+	pass request url "api.example.com/" forward to "api"
+}
+
+relay "gateway" {
+	listen on www.example.com port 443 tls
+	protocol "vhosts"
+	forward "wiki" to <wiki> port 3000 check http "/" code 200 \e
+		backup "wiki-standby"
+	forward "wiki-standby" to <wikistandby> port 3000 check tcp
+	forward "api" with tls to <api> port 8443 \e
+		check https "/status" code 200
+}
+.Ed
+.Pp
+The following relay example will accept incoming connections to port
 2222 and forward them to a remote SSH server.
 The TCP
 .Ic nodelay

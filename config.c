@@ -1052,10 +1052,15 @@ config_setrelay(struct relayd *env, struct relay *rlay)
 
 		/* Now send the tables associated to this relay */
 		TAILQ_FOREACH(rlt, &rlay->rl_tables, rlt_entry) {
+			memset(&crt, 0, sizeof(crt));
 			crt.id = rlt->rlt_table->conf.id;
 			crt.relayid = rlay->rl_conf.id;
 			crt.mode = rlt->rlt_mode;
 			crt.flags = rlt->rlt_flags;
+			(void)strlcpy(crt.name, rlt->rlt_name,
+			    sizeof(crt.name));
+			(void)strlcpy(crt.backup, rlt->rlt_backupname,
+			    sizeof(crt.backup));
 
 			c = 0;
 			iov[c].iov_base = &crt;
@@ -1199,6 +1204,11 @@ config_getrelaytable(struct relayd *env, struct imsg *imsg)
 	rlt->rlt_table = table;
 	rlt->rlt_mode = crt.mode;
 	rlt->rlt_flags = crt.flags;
+	crt.name[sizeof(crt.name) - 1] = '\0';
+	crt.backup[sizeof(crt.backup) - 1] = '\0';
+	(void)strlcpy(rlt->rlt_name, crt.name, sizeof(rlt->rlt_name));
+	(void)strlcpy(rlt->rlt_backupname, crt.backup,
+	    sizeof(rlt->rlt_backupname));
 
 	TAILQ_INSERT_TAIL(&rlay->rl_tables, rlt, rlt_entry);
 
