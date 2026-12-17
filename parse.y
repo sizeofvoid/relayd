@@ -143,6 +143,7 @@ struct relay	*relay_inherit(struct relay *, struct relay *);
 int		 getservice(char *);
 int		 is_if_in_group(const char *, const char *);
 static struct keyname *proto_keyname(char *);
+static int	 proto_http_add_upgrade(struct protocol *, const char *);
 static int	 rule_kv_uniq_check(struct relay_rule *, enum key_type,
 		    const char *);
 static int	 rule_kv_sanity_check(enum key_type, enum key_option,
@@ -207,7 +208,7 @@ typedef struct {
 %token	SACK SCRIPT SEND SESSION SET SOCKET SPLICE SRCHASH STATE STICKYADDR
 %token	STRIP STYLE
 %token	TABLE TAG TAGGED TCP TICKETS TIMEOUT TLS TO TRANSPARENT TTL
-%token	URL
+%token	UPGRADE URL
 %token	V1 V2 VALUE VERBOSE LEVEL
 %token	WEBSOCKETS WITH
 %token	<v.string>	STRING
@@ -1247,6 +1248,13 @@ httpflags	: HEADERLEN NUMBER	{
 		}
 		| WEBSOCKETS	{ proto->httpflags |= HTTPFLAG_WEBSOCKETS; }
 		| NO WEBSOCKETS	{ proto->httpflags &= ~HTTPFLAG_WEBSOCKETS; }
+		| UPGRADE STRING	{
+			if (proto_http_add_upgrade(proto, $2) == -1) {
+				free($2);
+				YYERROR;
+			}
+			free($2);
+		}
 		;
 
 tcpflags_l	: tcpflags comma tcpflags_l
@@ -2858,6 +2866,7 @@ lookup(char *s)
 		{ "to",			TO },
 		{ "transparent",	TRANSPARENT },
 		{ "ttl",		TTL },
+		{ "upgrade",		UPGRADE },
 		{ "url",		URL },
 		{ "v1",			V1 },
 		{ "v2",			V2 },
@@ -3940,6 +3949,27 @@ is_if_in_group(const char *ifname, const char *groupname)
 end:
 	close(s);
 	return (ret);
+}
+
+static int
+proto_http_add_upgrade(struct protocol *p, const char *name)
+{
+	if (strcasecmp(name, "websocket") == 0) {
+		p->httpflags |= HTTPFLAG_WEBSOCKETS;
+		return (0);
+	}
+	if (p->httpupgradecount >= HTTP_UPGRADE_MAX) {
+		yyerror("too many upgrade protocols");
+		return (-1);
+	}
+	if (strlcpy(p->httpupgrade[p->httpupgradecount], name,
+	    HTTP_UPGRADE_LEN) >= HTTP_UPGRADE_LEN) {
+		yyerror("upgrade protocol too long");
+		return (-1);
+	}
+	p->httpupgradecount++;
+
+	return (0);
 }
 
 struct keyname*
