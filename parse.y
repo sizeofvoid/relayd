@@ -140,6 +140,9 @@ void		 host_free(struct addresslist *);
 struct table	*table_inherit(struct table *);
 int		 relay_id(struct relay *);
 struct relay	*relay_inherit(struct relay *, struct relay *);
+static int	 relay_forward(struct relay_table *, const char *,
+		    const char *);
+static int	 relay_forward_check(struct relay *);
 int		 getservice(char *);
 int		 is_if_in_group(const char *, const char *);
 static struct keyname *proto_keyname(char *);
@@ -186,7 +189,7 @@ typedef struct {
 %}
 
 %token	AGENTX APPEND
-%token	BACKLOG BINARY BLOCK BUFFER BRIEF
+%token	BACKLOG BACKUP BINARY BLOCK BUFFER BRIEF
 %token	CA CACHE CERTIFICATE CHANGES CHECK CHECKS CIPHERS CLIENT CODE
 %token	CONNECTION CONNECTIONS CONTEXT COOKIE
 %token	DEMOTE DESTINATION DIGEST DISABLE
@@ -213,8 +216,9 @@ typedef struct {
 %token	<v.string>	STRING
 %token  <v.number>	NUMBER
 %type	<v.string>	context hostname interface table path
+%type	<v.string>	optfwdname optbackup
 %type	<v.number>	http_type logopt loglevel quick
-%type	<v.number>	dstmode flag forwardmode retry
+%type	<v.number>	dstmode flag forwardmode forwardspec retry
 %type	<v.number>	opttls opttlsclient optproxyproto
 %type	<v.number>	redirect_proto relay_proto match pflog
 %type	<v.number>	action actionlog ruleaf key_option optpattern
@@ -264,6 +268,14 @@ opttls		: /*empty*/	{ $$ = 0; }
 
 opttlsclient	: /*empty*/	{ $$ = 0; }
 		| WITH TLS	{ $$ = 1; }
+		;
+
+optfwdname	: /*empty*/	{ $$ = NULL; }
+		| STRING	{ $$ = $1; }
+		;
+
+optbackup	: /*empty*/	{ $$ = NULL; }
+		| BACKUP STRING	{ $$ = $2; }
 		;
 
 http_type	: HTTP		{ $$ = 0; }
@@ -1923,6 +1935,20 @@ ruleopts	: METHOD STRING					{
 				free($3);
 				YYERROR;
 			}
+			log_warnx("%s:%d: forward to <%s> in a protocol is "
+			    "deprecated, use forward to \"%s\"",
+			    file->name, yylval.lineno, $3, $3);
+			free($3);
+		}
+		| FORWARD TO STRING				{
+			if (strlcpy(rule->rule_tablename, $3,
+			    sizeof(rule->rule_tablename)) >=
+			    sizeof(rule->rule_tablename)) {
+				yyerror("invalid forward name");
+				free($3);
+				YYERROR;
+			}
+			rule->rule_flags |= RULE_FLAG_FORWARD;
 			free($3);
 		}
 		| TAG STRING					{
@@ -2186,6 +2212,8 @@ relay		: RELAY STRING	{
 				rlay->rl_proto = &conf->sc_proto_default;
 				rlay->rl_conf.proto = conf->sc_proto_default.id;
 			}
+			if (relay_forward_check(rlay) == -1)
+				YYERROR;
 
 			if (TAILQ_EMPTY(&rlay->rl_proto->tlscerts) &&
 			    relay_load_certfiles(conf, rlay, NULL) == -1) {
@@ -2282,18 +2310,41 @@ relayoptsl	: LISTEN ON STRING port opttls {
 			tableport = $4.val[0];
 			host_free(&al);
 		}
-		| forwardmode opttlsclient TO forwardspec dstaf optproxyproto {
+		| forwardmode optfwdname opttlsclient TO forwardspec dstaf
+		    optproxyproto optbackup {
+			struct relay_table	*rlt;
+
 			rlay->rl_conf.fwdmode = $1;
 			if ($1 == FWD_ROUTE) {
 				yyerror("no route for relays");
+				free($2);
+				free($8);
 				YYERROR;
 			}
-			if ($2) {
+			if ($5) {
+				rlt = TAILQ_LAST(&rlay->rl_tables, relaytables);
+				if (relay_forward(rlt, $2, $8) == -1) {
+					free($2);
+					free($8);
+					YYERROR;
+				}
+				if ($3)
+					rlt->rlt_flags |= F_TLSCLIENT;
+			} else if ($2 != NULL || $8 != NULL) {
+				yyerror("forward name and backup require "
+				    "a table");
+				free($2);
+				free($8);
+				YYERROR;
+			}
+			free($2);
+			free($8);
+			if ($3) {
 				rlay->rl_conf.flags |= F_TLSCLIENT;
 				conf->sc_conf.flags |= F_TLSCLIENT;
 			}
 
-			rlay->rl_conf.flags |= $6;
+			rlay->rl_conf.flags |= $7;
 		}
 		| SESSION TIMEOUT NUMBER		{
 			if ((rlay->rl_conf.timeout.tv_sec = $3) < 0) {
@@ -2359,16 +2410,19 @@ forwardspec	: STRING port retry	{
 			rlay->rl_conf.dstport = h->port.val[0];
 			rlay->rl_conf.dstretry = $3;
 			host_free(&al);
+			$$ = 0;
 		}
 		| NAT LOOKUP retry	{
 			conf->sc_conf.flags |= F_NEEDPF;
 			rlay->rl_conf.flags |= F_NATLOOK;
 			rlay->rl_conf.dstretry = $3;
+			$$ = 0;
 		}
 		| DESTINATION retry		{
 			conf->sc_conf.flags |= F_NEEDPF;
 			rlay->rl_conf.flags |= F_DIVERT;
 			rlay->rl_conf.dstretry = $2;
+			$$ = 0;
 		}
 		| tablespec	{
 			struct relay_table	*rlt;
@@ -2393,6 +2447,7 @@ forwardspec	: STRING port retry	{
 			hashkey = NULL;
 
 			TAILQ_INSERT_TAIL(&rlay->rl_tables, rlt, rlt_entry);
+			$$ = 1;
 		}
 		;
 
@@ -2747,6 +2802,7 @@ lookup(char *s)
 		{ "agentx",		AGENTX },
 		{ "append",		APPEND },
 		{ "backlog",		BACKLOG },
+		{ "backup",		BACKUP },
 		{ "binary",		BINARY },
 		{ "block",		BLOCK },
 		{ "brief",		BRIEF },
@@ -3857,6 +3913,10 @@ relay_inherit(struct relay *ra, struct relay *rb)
 		rtb->rlt_table = rta->rlt_table;
 		rtb->rlt_mode = rta->rlt_mode;
 		rtb->rlt_flags = rta->rlt_flags;
+		(void)strlcpy(rtb->rlt_name, rta->rlt_name,
+		    sizeof(rtb->rlt_name));
+		(void)strlcpy(rtb->rlt_backupname, rta->rlt_backupname,
+		    sizeof(rtb->rlt_backupname));
 
 		TAILQ_INSERT_TAIL(&rb->rl_tables, rtb, rlt_entry);
 	}
@@ -3874,6 +3934,124 @@ relay_inherit(struct relay *ra, struct relay *rb)
 	}
 	free(rb);
 	return (NULL);
+}
+
+static int
+relay_forward(struct relay_table *rlt, const char *name, const char *backup)
+{
+	struct relay_table	*r;
+	char			 tname[TABLE_NAME_SIZE];
+
+	(void)strlcpy(tname, rlt->rlt_table->conf.name, sizeof(tname));
+	tname[strcspn(tname, ":")] = '\0';
+
+	if (name == NULL) {
+		if (backup != NULL) {
+			yyerror("backup requires a named forward");
+			return (-1);
+		}
+		log_warnx("%s:%d: unnamed forward to <%s> is deprecated, "
+		    "use forward \"%s\" to <%s>", file->name, yylval.lineno,
+		    tname, tname, tname);
+	} else {
+		if (*name == '\0' || strlcpy(rlt->rlt_name, name,
+		    sizeof(rlt->rlt_name)) >= sizeof(rlt->rlt_name)) {
+			yyerror("invalid forward name");
+			return (-1);
+		}
+		if (backup != NULL && (*backup == '\0' ||
+		    strlcpy(rlt->rlt_backupname, backup,
+		    sizeof(rlt->rlt_backupname)) >=
+		    sizeof(rlt->rlt_backupname))) {
+			yyerror("invalid backup forward name");
+			return (-1);
+		}
+	}
+
+	/* forwards to tables are either all named or all unnamed */
+	r = TAILQ_FIRST(&rlay->rl_tables);
+	if ((r->rlt_name[0] == '\0') != (rlt->rlt_name[0] == '\0')) {
+		yyerror("relay %s mixes named and unnamed forwards",
+		    rlay->rl_conf.name);
+		return (-1);
+	}
+	if (name == NULL)
+		return (0);
+	TAILQ_FOREACH(r, &rlay->rl_tables, rlt_entry) {
+		if (r != rlt && strcmp(r->rlt_name, name) == 0) {
+			yyerror("forward \"%s\" defined twice", name);
+			return (-1);
+		}
+	}
+
+	return (0);
+}
+
+static int
+relay_forward_check(struct relay *rl)
+{
+	struct relay_table	*rlt, *bak;
+	struct relay_rule	*rr;
+	const char		*name;
+	int			 named, hops, n = 0;
+
+	rlt = TAILQ_FIRST(&rl->rl_tables);
+	named = rlt != NULL && rlt->rlt_name[0] != '\0';
+
+	TAILQ_FOREACH(rlt, &rl->rl_tables, rlt_entry) {
+		/* unnamed forwards keep the relay wide "with tls" */
+		if (!named && (rl->rl_conf.flags & F_TLSCLIENT))
+			rlt->rlt_flags |= F_TLSCLIENT;
+		n++;
+	}
+
+	/* every backup must exist and the chain must end */
+	TAILQ_FOREACH(rlt, &rl->rl_tables, rlt_entry) {
+		bak = rlt;
+		for (hops = 0; bak->rlt_backupname[0] != '\0'; hops++) {
+			if (hops == n) {
+				yyerror("relay %s: backup loop in forward "
+				    "\"%s\"", rl->rl_conf.name, rlt->rlt_name);
+				return (-1);
+			}
+			name = bak->rlt_backupname;
+			TAILQ_FOREACH(bak, &rl->rl_tables, rlt_entry)
+				if (strcmp(bak->rlt_name, name) == 0)
+					break;
+			if (bak == NULL) {
+				yyerror("relay %s: unknown backup forward "
+				    "\"%s\"", rl->rl_conf.name, name);
+				return (-1);
+			}
+		}
+	}
+
+	/* the protocol must point to forwards of this relay */
+	TAILQ_FOREACH(rr, &rl->rl_proto->rules, rule_entry) {
+		if (rr->rule_tablename[0] == '\0')
+			continue;
+		if ((rr->rule_flags & RULE_FLAG_FORWARD) == 0) {
+			if (named) {
+				yyerror("relay %s: protocol %s: use "
+				    "forward to \"name\" instead of <%s>",
+				    rl->rl_conf.name, rl->rl_proto->name,
+				    rr->rule_tablename);
+				return (-1);
+			}
+			continue;
+		}
+		TAILQ_FOREACH(rlt, &rl->rl_tables, rlt_entry)
+			if (strcmp(rlt->rlt_name, rr->rule_tablename) == 0)
+				break;
+		if (rlt == NULL) {
+			yyerror("relay %s: protocol %s: unknown forward \"%s\"",
+			    rl->rl_conf.name, rl->rl_proto->name,
+			    rr->rule_tablename);
+			return (-1);
+		}
+	}
+
+	return (0);
 }
 
 int

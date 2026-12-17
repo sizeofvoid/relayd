@@ -1181,25 +1181,6 @@ rule_delete(struct relay_rules *rules, struct relay_rule *rule)
 	free(rule);
 }
 
-void
-rule_settable(struct relay_rules *rules, struct relay_table *rlt)
-{
-	struct relay_rule	*r;
-	char			 pname[TABLE_NAME_SIZE];
-
-	if (rlt->rlt_table == NULL || strlcpy(pname, rlt->rlt_table->conf.name,
-	    sizeof(pname)) >= sizeof(pname))
-		return;
-
-	pname[strcspn(pname, ":")] = '\0';
-
-	TAILQ_FOREACH(r, rules, rule_entry) {
-		if (r->rule_tablename[0] &&
-		    strcmp(pname, r->rule_tablename) == 0)
-			r->rule_table = rlt;
-	}
-}
-
 /*
  * Utility functions
  */

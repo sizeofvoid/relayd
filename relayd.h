@@ -134,6 +134,8 @@ struct ctl_relaytable {
 	objid_t		 relayid;
 	int		 mode;
 	u_int32_t	 flags;
+	char		 name[TABLE_NAME_SIZE];
+	char		 backup[TABLE_NAME_SIZE];
 };
 
 enum fd_type {
@@ -593,6 +595,7 @@ struct rsession {
 	struct relay			*se_relay;
 	struct ctl_natlook		*se_cnl;
 	int				 se_bnds;
+	int				 se_tlsclient;
 	u_int16_t			 se_tag;
 	u_int16_t			 se_label;
 
@@ -665,6 +668,7 @@ struct relay_rule {
 
 #define RULE_FLAG_QUICK		0x01
 #define RULE_FLAG_LOG		0x02
+#define RULE_FLAG_FORWARD	0x04	/* rule_tablename is a forward name */
 	u_int8_t		 rule_flags;
 
 	int			 rule_label;
@@ -675,7 +679,6 @@ struct relay_rule {
 	int			 rule_af;
 	struct rule_addr	 rule_src;
 	struct rule_addr	 rule_dst;
-	struct relay_table	*rule_table;
 
 	u_int			 rule_method;
 	char			 rule_labelname[LABEL_NAME_SIZE];
@@ -783,6 +786,9 @@ TAILQ_HEAD(protolist, protocol);
 
 struct relay_table {
 	struct table		*rlt_table;
+	struct relay_table	*rlt_backup;
+	char			 rlt_name[TABLE_NAME_SIZE];
+	char			 rlt_backupname[TABLE_NAME_SIZE];
 	u_int32_t		 rlt_flags;
 	int			 rlt_mode;
 	u_int32_t		 rlt_index;
@@ -1233,6 +1239,7 @@ int		relay_reset_event(struct rsession *, struct ctl_relay_event *);
 void		relay_natlook(int, short, void *);
 void		relay_session(struct rsession *);
 int		relay_from_table(struct rsession *);
+struct relay_table *relay_rule_table(struct relay *, struct relay_rule *);
 int		relay_socket_af(struct sockaddr_storage *, in_port_t);
 in_port_t	relay_socket_getport(struct sockaddr_storage *);
 int		relay_cmp_af(struct sockaddr_storage *,
@@ -1388,8 +1395,6 @@ int			 rule_add(struct protocol *, struct relay_rule *,
 void			 rule_delete(struct relay_rules *, struct relay_rule *);
 void			 rule_free(struct relay_rule *);
 struct relay_rule	*rule_inherit(struct relay_rule *);
-void			 rule_settable(struct relay_rules *,
-    struct relay_table *);
 RB_PROTOTYPE(kvtree, kv, kv_node, kv_cmp);
 
 /* carp.c */

@@ -245,7 +245,9 @@ relay_ruledebug(struct relay_rule *rule)
 		    kvv ? "" : "\"");
 	}
 
-	if (rule->rule_tablename[0])
+	if (rule->rule_flags & RULE_FLAG_FORWARD)
+		fprintf(stderr, "forward to \"%s\" ", rule->rule_tablename);
+	else if (rule->rule_tablename[0])
 		fprintf(stderr, "forward to <%s> ", rule->rule_tablename);
 
 	if (rule->rule_tag == -1)
@@ -449,7 +451,7 @@ relay_launch(void)
 	void			 (*callback)(int, short, void *);
 	struct relay		*rlay;
 	struct host		*host;
-	struct relay_table	*rlt;
+	struct relay_table	*rlt, *bak;
 
 	TAILQ_FOREACH(rlay, env->sc_relays, rl_entry) {
 		if ((rlay->rl_conf.flags & (F_TLS|F_TLSCLIENT)) &&
@@ -457,12 +459,17 @@ relay_launch(void)
 			fatalx("%s: failed to create TLS context", __func__);
 
 		TAILQ_FOREACH(rlt, &rlay->rl_tables, rlt_entry) {
-			/*
-			 * set rule->rule_table in advance and save time
-			 * looking up for this later on rule/connection
-			 * evalution
-			 */
-			rule_settable(&rlay->rl_proto->rules, rlt);
+			/* resolve the backup forward, checked by the parser */
+			if (rlt->rlt_backupname[0] != '\0') {
+				TAILQ_FOREACH(bak, &rlay->rl_tables, rlt_entry)
+					if (strcmp(bak->rlt_name,
+					    rlt->rlt_backupname) == 0)
+						break;
+				if (bak == NULL)
+					fatalx("%s: unknown backup forward %s",
+					    __func__, rlt->rlt_backupname);
+				rlt->rlt_backup = bak;
+			}
 
 			rlt->rlt_index = 0;
 			rlt->rlt_nhosts = 0;
@@ -726,7 +733,7 @@ relay_connected(int fd, short sig, void *arg)
 		}
 	}
 
-	if ((rlay->rl_conf.flags & F_TLSCLIENT) && (out->tls == NULL)) {
+	if (con->se_tlsclient && (out->tls == NULL)) {
 		relay_tls_transaction(con, out);
 		return;
 	}
@@ -1169,6 +1176,7 @@ relay_accept(int fd, short event, void *arg)
 	con->se_out.dir = RELAY_DIR_RESPONSE;
 	con->se_retry = rlay->rl_conf.dstretry;
 	con->se_bnds = -1;
+	con->se_tlsclient = rlay->rl_conf.flags & F_TLSCLIENT;
 	con->se_out.port = rlay->rl_conf.dstport;
 	switch (ss.ss_family) {
 	case AF_INET:
@@ -1301,16 +1309,24 @@ relay_from_table(struct rsession *con)
 	int			 maxtries;
 	u_int64_t		 p = 0;
 
-	/* the table is already selected */
-	if (con->se_table != NULL) {
-		rlt = con->se_table;
-		table = rlt->rlt_table;
-		if (table->conf.check && !table->up)
-			table = NULL;
+	/*
+	 * Use the selected forward or the first named forward, and
+	 * follow its backup forwards until a table is up.
+	 */
+	rlt = TAILQ_FIRST(&rlay->rl_tables);
+	if (con->se_table != NULL || rlt->rlt_name[0] != '\0') {
+		if (con->se_table != NULL)
+			rlt = con->se_table;
+		for (; rlt != NULL; rlt = rlt->rlt_backup) {
+			table = rlt->rlt_table;
+			if (!table->conf.check || table->up)
+				goto gottable;
+		}
+		table = NULL;
 		goto gottable;
 	}
 
-	/* otherwise grep the first active table */
+	/* otherwise grep the first active table (unnamed forwards) */
 	TAILQ_FOREACH(rlt, &rlay->rl_tables, rlt_entry) {
 		table = rlt->rlt_table;
 		if ((rlt->rlt_flags & F_USED) == 0 ||
@@ -1407,10 +1423,43 @@ relay_from_table(struct rsession *con)
 	if (rlt->rlt_mode == RELAY_DSTMODE_ROUNDROBIN)
 		rlt->rlt_index = host->idx + 1;
 	con->se_retry = host->conf.retry;
+	con->se_tlsclient = rlt->rlt_flags & F_TLSCLIENT;
 	con->se_out.port = table->conf.port;
 	bcopy(&host->conf.ss, &con->se_out.ss, sizeof(con->se_out.ss));
 
 	return (0);
+}
+
+/*
+ * Find the forward of a relay that a protocol rule points to.  The
+ * protocol may be shared by several relays, so this is done per relay.
+ */
+struct relay_table *
+relay_rule_table(struct relay *rlay, struct relay_rule *rule)
+{
+	struct relay_table	*rlt, *found = NULL;
+	char			 pname[TABLE_NAME_SIZE];
+
+	if (rule->rule_tablename[0] == '\0')
+		return (NULL);
+
+	TAILQ_FOREACH(rlt, &rlay->rl_tables, rlt_entry) {
+		if (rule->rule_flags & RULE_FLAG_FORWARD) {
+			if (strcmp(rlt->rlt_name, rule->rule_tablename) == 0)
+				return (rlt);
+			continue;
+		}
+
+		/* deprecated "forward to <table>", the last one wins */
+		if (strlcpy(pname, rlt->rlt_table->conf.name,
+		    sizeof(pname)) >= sizeof(pname))
+			continue;
+		pname[strcspn(pname, ":")] = '\0';
+		if (strcmp(pname, rule->rule_tablename) == 0)
+			found = rlt;
+	}
+
+	return (found);
 }
 
 void

@@ -1678,13 +1678,14 @@ relay_match_actions(struct ctl_relay_event *cre, struct relay_rule *rule,
     struct kvlist *matches, struct kvlist *actions, struct relay_table **tbl)
 {
 	struct rsession		*con = cre->con;
+	struct relay_table	*rlt;
 	struct kv		*kv;
 
 	/*
 	 * Apply the following options instantly (action per match).
 	 */
-	if (rule->rule_table != NULL) {
-		*tbl = rule->rule_table;
+	if ((rlt = relay_rule_table(con->se_relay, rule)) != NULL) {
+		*tbl = rlt;
 		con->se_out.ss.ss_family = AF_UNSPEC;
 	}
 	if (rule->rule_tag != 0)
