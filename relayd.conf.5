@@ -1473,6 +1473,14 @@ block url pattern "^example%.com/index%.html$"
 pass request url pattern "^[%w%-]+%.example%.com/api/"
 .Ed
 .Pp
+A literal
+.Ar key
+without a path, such as
+.Dq example.com ,
+is the same as
+.Dq example.com/
+and matches the whole site including its subdomains.
+.Pp
 The
 .Ar value
 is not used for

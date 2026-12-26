@@ -68,6 +68,7 @@ int		 parent_dispatch_ca(int, struct privsep_proc *,
     struct imsg *);
 int		 bindany(struct ctl_bindany *);
 void		 parent_tls_ticket_rekey(int, short, void *);
+static int	 rule_url_slash(struct kv *);
 
 struct relayd			*relayd_env;
 
@@ -1011,6 +1012,29 @@ kv_cmp(struct kv *a, struct kv *b)
 
 RB_GENERATE(kvtree, kv, kv_node, kv_cmp);
 
+/*
+ * The looked up URL always has a path, so a literal url key which is only
+ * a hostname would never match. Append the missing slash.
+ */
+static int
+rule_url_slash(struct kv *kv)
+{
+	if (kv->kv_type != KEY_TYPE_URL || kv->kv_key == NULL ||
+	    kv->kv_digest != DIGEST_NONE ||
+	    (kv->kv_flags & (KV_FLAG_KEY_PATTERN | KV_FLAG_KEY_GLOBBING |
+	    KV_FLAG_KEY_GLOBBING_ICASE)) || strchr(kv->kv_key, '/') != NULL)
+		return (0);
+	/* url log keys can be a glob(7), such as the default "*" */
+	if (kv->kv_option == KEY_OPTION_LOG &&
+	    strpbrk(kv->kv_key, "*?[\\") != NULL)
+		return (0);
+
+	log_warnx("url \"%s\" has no path, using \"%s/\"",
+	    kv->kv_key, kv->kv_key);
+
+	return (kv_setkey(kv, "%s/", kv->kv_key));
+}
+
 int
 rule_add(struct protocol *proto, struct relay_rule *rule, const char *rulefile)
 {
@@ -1083,6 +1107,9 @@ rule_add(struct protocol *proto, struct relay_rule *rule, const char *rulefile)
 		     KV_FLAG_KEY_GLOBBING | KV_FLAG_KEY_GLOBBING_ICASE)) == 0 &&
 		    strpbrk(kv->kv_key, "*?[") != NULL)
 			kv->kv_flags |= KV_FLAG_KEY_GLOBBING_ICASE;
+
+		if (rule_url_slash(kv) == -1)
+			goto fail;
 	}
 
 	if (rulefile == NULL) {
@@ -1107,7 +1134,8 @@ rule_add(struct protocol *proto, struct relay_rule *rule, const char *rulefile)
 			if (kv->kv_type != i)
 				continue;
 			free(kv->kv_key);
-			if ((kv->kv_key = strdup(buf)) == NULL) {
+			if ((kv->kv_key = strdup(buf)) == NULL ||
+			    rule_url_slash(kv) == -1) {
 				rule_free(r);
 				free(r);
 				goto fail;
