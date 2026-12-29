@@ -97,6 +97,7 @@ static int	 relay_http_is_field_value(const char *, int);
 static char	*relay_http_trim_ows(char *);
 static int	 relay_http_is_content_length(const char *);
 static int	 relay_http_validate(struct ctl_relay_event *, const char **);
+static void	 relay_http_keepalive(struct ctl_relay_event *);
 
 static struct relayd	*env = NULL;
 
@@ -276,6 +277,20 @@ relay_http_validate(struct ctl_relay_event *cre, const char **msg)
 	return (0);
 }
 
+/*
+ * Data in one direction keeps the session alive, restart the read
+ * timeout of the other side.
+ */
+static void
+relay_http_keepalive(struct ctl_relay_event *cre)
+{
+	struct bufferevent	*bev = cre->dst->bev;
+
+	/* Do not enable a side that has been stopped */
+	if (bev != NULL && (bev->enabled & EV_READ))
+		bufferevent_enable(bev, EV_READ);
+}
+
 void
 relay_read_http(struct bufferevent *bev, void *arg)
 {
@@ -298,6 +313,7 @@ relay_read_http(struct bufferevent *bev, void *arg)
 
 	getmonotime(&con->se_tv_last);
 	cre->timedout = 0;
+	relay_http_keepalive(cre);
 
 	size = EVBUFFER_LENGTH(src);
 	log_debug("%s: session %d: size %lu, to read %lld",
@@ -787,6 +803,7 @@ relay_read_httpcontent(struct bufferevent *bev, void *arg)
 
 	getmonotime(&con->se_tv_last);
 	cre->timedout = 0;
+	relay_http_keepalive(cre);
 
 	size = EVBUFFER_LENGTH(src);
 	log_debug("%s: session %d: size %lu, to read %lld", __func__,
@@ -845,6 +862,7 @@ relay_read_httpchunks(struct bufferevent *bev, void *arg)
 
 	getmonotime(&con->se_tv_last);
 	cre->timedout = 0;
+	relay_http_keepalive(cre);
 
 	do {
 		size = EVBUFFER_LENGTH(src);
