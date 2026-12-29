@@ -266,6 +266,8 @@ struct http_method_node {
 
 struct http_session {
 	SIMPLEQ_HEAD(, http_method_node) hs_methods;
+	/* request body not read */
+	int				 hs_unread_body;
 };
 
 #endif /* HTTP_H */

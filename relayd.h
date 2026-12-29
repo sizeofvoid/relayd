@@ -1273,6 +1273,7 @@ void		 relay_http_init(struct relay *);
 void		 relay_abort_http(struct rsession *, u_int, const char *,
     u_int16_t);
 void		 relay_read_http(struct bufferevent *, void *);
+void		 relay_http_next(struct rsession *);
 void		 relay_close_http(struct rsession *);
 enum httpmethod	 relay_httpmethod_byname(const char *);
 const char	*relay_httpmethod_byid(u_int);

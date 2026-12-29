@@ -877,7 +877,11 @@ relay_write(struct bufferevent *bev, void *arg)
 		bufferevent_enable(cre->dst->bev, EV_READ);
 	if (relay_splice(cre->dst) == -1) {
 		relay_close(con, strerror(errno), 1);
+		return;
 	}
+
+	/* This might free the session */
+	relay_http_next(con);
 }
 
 void
@@ -1083,6 +1087,8 @@ relay_error(struct bufferevent *bev, short error, void *arg)
 		if (relay_spliceadjust(cre) == -1)
 			goto fail;
 		bufferevent_enable(cre->bev, EV_READ);
+		/* No write event at the end of a spliced body */
+		relay_http_next(con);
 		return;
 	}
 	if (error & (EVBUFFER_READ|EVBUFFER_WRITE|EVBUFFER_EOF)) {

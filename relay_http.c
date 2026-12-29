@@ -97,6 +97,7 @@ static int	 relay_http_is_field_value(const char *, int);
 static char	*relay_http_trim_ows(char *);
 static int	 relay_http_is_content_length(const char *);
 static int	 relay_http_validate(struct ctl_relay_event *, const char **);
+static int	 relay_http_res_pending(struct rsession *);
 
 static struct relayd	*env = NULL;
 
@@ -282,6 +283,7 @@ relay_read_http(struct bufferevent *bev, void *arg)
 	struct ctl_relay_event	*cre = arg;
 	struct http_descriptor	*desc = cre->desc;
 	struct rsession		*con = cre->con;
+	struct http_session	*hs = con->se_priv;
 	struct relay		*rlay = con->se_relay;
 	struct protocol		*proto = rlay->rl_proto;
 	struct evbuffer		*src = EVBUFFER_INPUT(bev);
@@ -295,6 +297,7 @@ relay_read_http(struct bufferevent *bev, void *arg)
 	struct kv		*connection_close = NULL;
 	int			 ws_response = 0;
 	int			 headers_only = 0;
+	int			 res_pending = 0;
 
 	getmonotime(&con->se_tv_last);
 	cre->timedout = 0;
@@ -302,7 +305,23 @@ relay_read_http(struct bufferevent *bev, void *arg)
 	size = EVBUFFER_LENGTH(src);
 	log_debug("%s: session %d: size %lu, to read %lld",
 	    __func__, con->se_id, size, cre->toread);
-	if (size == 0) {
+
+	/*
+	 * One request at a time, the responses must stay in order: do not
+	 * start this request before the response to the last one has been
+	 * sent.  relay_http_next() continues then.  The client counts as
+	 * idle, there is no read timeout until then.
+	 */
+	if (size != 0 && cre->dir == RELAY_DIR_REQUEST && cre->line == 0 &&
+	    relay_http_res_pending(con)) {
+		bufferevent_disable(bev, EV_READ);
+		cre->timedout = 1;
+		if (cre->toread == 0)
+			return;
+		/* The last request had a body, it might need to connect */
+		res_pending = 1;
+	}
+	if (size == 0 || res_pending) {
 		if (cre->dir == RELAY_DIR_RESPONSE)
 			return;
 		cre->toread = TOREAD_HTTP_HEADER;
@@ -359,6 +378,8 @@ relay_read_http(struct bufferevent *bev, void *arg)
 		}
 		/* Process the HTTP start-line (request or response status) */
 		if (++cre->line == 1) {
+			if (cre->dir == RELAY_DIR_REQUEST)
+				hs->hs_unread_body = 0;
 			/* No CTL, also no lone CR (RFC 9112 2.2, 3) */
 			if (!relay_http_is_field_value(line, 0)) {
 				if (cre->dir == RELAY_DIR_RESPONSE)
@@ -430,6 +451,8 @@ relay_read_http(struct bufferevent *bev, void *arg)
 					 * the GET, HEAD, COPY and MOVE methods
 					 * so strip Content-Length too.
 					 */
+					if (strcmp(value, "0") != 0)
+						hs->hs_unread_body = 1;
 					kv_delete(&desc->http_headers,
 					    desc->http_lastheader);
 					break;
@@ -763,6 +786,9 @@ relay_read_http(struct bufferevent *bev, void *arg)
 	case 0:
 		break;
 	}
+	/* Leave the request in the buffer until the response is complete */
+	if (res_pending)
+		return;
 	bufferevent_enable(bev, EV_READ);
 	if (EVBUFFER_LENGTH(src) && bev->readcb != relay_read_http)
 		bev->readcb(bev, arg);
@@ -773,6 +799,73 @@ relay_read_http(struct bufferevent *bev, void *arg)
 	return;
  abort:
 	free(line);
+}
+
+/*
+ * Returns 1 as long as the response to the last request is not complete.
+ */
+static int
+relay_http_res_pending(struct rsession *con)
+{
+	struct http_session	*hs = con->se_priv;
+	struct ctl_relay_event	*in = &con->se_in, *out = &con->se_out;
+
+	/* A response without a length ends with the connection */
+	if (out->bev != NULL && out->bev->readcb == relay_read)
+		return (0);
+	/* No response yet */
+	if (!SIMPLEQ_EMPTY(&hs->hs_methods))
+		return (1);
+	/* Not yet sent to the client */
+	if (in->bev != NULL && EVBUFFER_LENGTH(EVBUFFER_OUTPUT(in->bev)) != 0)
+		return (1);
+	if (out->bev == NULL)
+		return (0);
+	/* In the response header */
+	if (out->line != 0)
+		return (1);
+	/* The reader is not reset at the end of a spliced body */
+	if (out->bev->readcb == relay_read_httpcontent && out->toread == 0)
+		return (0);
+	return (out->bev->readcb != relay_read_http);
+}
+
+/*
+ * Start the next message if it is already in the buffer, there might be
+ * no further read event.  This might free the session.
+ */
+void
+relay_http_next(struct rsession *con)
+{
+	struct http_session	*hs = con->se_priv;
+	struct ctl_relay_event	*in = &con->se_in, *out = &con->se_out;
+
+	if (con->se_relay->rl_proto->type != RELAY_PROTO_HTTP ||
+	    hs == NULL || con->se_done)
+		return;
+	/* Nothing follows a response that ends with the connection */
+	if (out->bev != NULL && out->bev->readcb == relay_read)
+		return;
+
+	/* The next response, e.g. after 100 (Continue) */
+	if (!SIMPLEQ_EMPTY(&hs->hs_methods)) {
+		if (out->bev != NULL && out->bev->readcb == relay_read_http &&
+		    out->line == 0 &&
+		    EVBUFFER_LENGTH(EVBUFFER_INPUT(out->bev)) != 0)
+			relay_read_http(out->bev, out);
+		return;
+	}
+
+	/* The next request */
+	if (in->bev == NULL || in->bev->readcb != relay_read_http ||
+	    in->line != 0 || relay_http_res_pending(con))
+		return;
+	in->timedout = 0;
+	bufferevent_enable(in->bev, EV_READ);
+	/* An unread body must not be taken as the next request */
+	if (EVBUFFER_LENGTH(EVBUFFER_INPUT(in->bev)) != 0 &&
+	    !hs->hs_unread_body)
+		relay_read_http(in->bev, in);
 }
 
 void
